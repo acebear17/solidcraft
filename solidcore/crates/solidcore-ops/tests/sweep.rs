@@ -2035,6 +2035,90 @@ fn a_swept_circle_s_record_opens_again() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A rectangle revolved part way round: each end annulus has its closed-form area
+/// θ/2 (R² − r²), and every arc the corners sweep is recorded as its circle
+/// (tangency-labs/solidcore#3382, where at θ = 2 and θ = 4 one annulus came out about 1e-6
+/// small and its outer arc was a rational B-spline: the plane's trim was a fitted uv curve).
+/// Once on the y axis, once far from the origin on a tilted axis at a large radius.
+#[test]
+fn a_part_revolve_has_end_annuli_of_closed_form_area() {
+    use solidcore_record::brep::{Curve as RecordCurve, Surface};
+    rig_fixes();
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |v: [f64; 3]| v.map(|c| c / dot(v, v).sqrt());
+    let tilted = unit([0.3, 1.0, -0.45]);
+    let across = unit(cross(tilted, Z));
+    // (origin, axis, radial direction, inner radius, outer radius, height)
+    let setups = [
+        ([0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 2.0, 5.0, 4.0),
+        ([10.0, -3.0, 7.0], tilted, across, 2000.0, 7300.0, 1500.0),
+    ];
+    let mut failed = Vec::new();
+    for (origin, axis, radial, r_in, r_out, h) in setups {
+        let at = |r: f64, y: f64| [0, 1, 2].map(|i| origin[i] + r * radial[i] + y * axis[i]);
+        let profile = polygon(&[at(r_in, 0.0), at(r_out, 0.0), at(r_out, h), at(r_in, h)]);
+        let near = 1e-12 * (r_out + h);
+        for theta in [2.0, 4.0] {
+            let case = format!("r {r_in}..{r_out} at {origin:?}, θ {theta}");
+            let body = revolve(&profile, origin, axis, theta, true).unwrap();
+            let (record, order) = body.to_record().unwrap();
+            let annulus = theta / 2.0 * (r_out * r_out - r_in * r_in);
+            let mut annuli = 0;
+            for (i, face) in record.faces.iter().enumerate() {
+                let Surface::Plane { u_axis, v_axis, .. } = &face.surface else {
+                    continue;
+                };
+                if dot(cross(*u_axis, *v_axis), axis).abs() < 0.5 {
+                    continue;
+                }
+                annuli += 1;
+                let area = body.face_centroid(&order, i, 1e-8).unwrap().area;
+                if rel(area, annulus) > 1e-12 {
+                    failed.push(format!(
+                        "{case}: face {i} area {area} vs {annulus} (rel {:e})",
+                        rel(area, annulus)
+                    ));
+                }
+            }
+            if annuli != 2 {
+                failed.push(format!("{case}: {annuli} end annuli, not 2"));
+            }
+            let mut arcs = 0;
+            for (i, edge) in record.edges.iter().enumerate() {
+                match &edge.curve {
+                    RecordCurve::Line { .. } => {}
+                    RecordCurve::Circle { frame, radius } => {
+                        arcs += 1;
+                        let d = [0, 1, 2].map(|k| frame.origin[k] - origin[k]);
+                        let along = dot(d, axis);
+                        let off = [0, 1, 2].map(|k| d[k] - along * axis[k]);
+                        let on_axis = dot(off, off).sqrt() < near
+                            && (along.abs() < near || (along - h).abs() < near);
+                        let square = dot(frame.x_axis, axis).abs() < 1e-12
+                            && dot(frame.y_axis, axis).abs() < 1e-12;
+                        let sized = rel(*radius, r_in) < 1e-12 || rel(*radius, r_out) < 1e-12;
+                        if !(on_axis && square && sized) {
+                            failed.push(format!("{case}: edge {i} circle {frame:?} r {radius}"));
+                        }
+                    }
+                    other => failed.push(format!("{case}: edge {i} is not a circle: {other:?}")),
+                }
+            }
+            if arcs != 4 {
+                failed.push(format!("{case}: {arcs} arcs, not 4"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A swept circle saved before #21509 squared the record's plane axes: its cap planes' v axes
 /// are off square by about 1.36e-14 times their size (tangency-labs/solidcraft#21752). The
 /// record opens, as the same solid, and the record it writes again opens too.

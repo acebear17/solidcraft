@@ -67,6 +67,13 @@
 //!   [`cover_axis_chords`] covers that chord. A plain revolve leaves the scale
 //!   unset: on-axis tests use `eps` and side curves use `start_curve_tol`.
 //!   The walls are not moved. Not upstream.
+//! - **Plane side arcs** (not upstream: SolidCraft change,
+//!   tangency-labs/solidcore#3382). With `make_analytics` set, an edge perpendicular
+//!   to the axis gives its plane the circular arcs its vertices sweep as side trims
+//!   (`create_analytic_curve` of the rational B-spline, same parameterisation) instead
+//!   of the bare B-splines, as the analytic surfaces' trims are circles. A part turn's
+//!   B-spline control hull leaves the plane's swollen square, and the plane's
+//!   control-point drop then falls back to a fitted, inexact uv trim.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -1126,6 +1133,36 @@ impl RotationalSweepGeometry {
                 OP_EDGE_HIGHER,
                 "create_natural_uv_trim_curves gives a surface's four natural boundary curves, with their uv lines and orientations",
             ));
+        }
+        // SolidCraft change (tangency-labs/solidcore#3382): a plane's side arcs are the
+        // circles their vertices sweep, as the analytic surfaces' trims are. As B-splines
+        // a part turn's control hull leaves the plane's swollen square and the plane's
+        // control-point drop gives way to a fitted, inexact uv trim.
+        if is_plane && self.base.make_analytics {
+            for side in [1, 3] {
+                let Some(slot) = a3d.get_mut(side) else {
+                    continue;
+                };
+                let Some(curve) = slot.as_ref() else {
+                    continue;
+                };
+                // The same test the side curve meets below, so a side the closed path's
+                // corner band drops stays as it is.
+                let drop_tol = side_curve_degeneracy_tol(
+                    k,
+                    self.base_pt,
+                    self.axis,
+                    curve,
+                    orig_edge_tol,
+                    self.omitted_corner_band,
+                )?;
+                if curve.is_degenerate(k, drop_tol, None)? {
+                    continue;
+                }
+                if let Some(circle) = curve.create_analytic_curve(k, &curve.natural_interval())? {
+                    *slot = Some(circle);
+                }
+            }
         }
         let mut roles = [Role::Base, Role::Side1, Role::Swept, Role::Side3];
 
