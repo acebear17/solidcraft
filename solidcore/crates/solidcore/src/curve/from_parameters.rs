@@ -547,6 +547,13 @@ fn spline_record(c: &BSplineCurve) -> Result<Record> {
 /// of a plane face, distances along its unit axes, are its kernel parameters times its
 /// scales; `[1, 1]` elsewhere, copied).
 ///
+/// An end knot run longer than degree + 1 (the kernel makes knots closer than its zero
+/// equal, so a sliver span at a trim's end closes up) is cut back to degree + 1, with as
+/// many poles at that end: their basis functions span no parameters, so the record is the
+/// curve the kernel's spans run over. Only the closed-up end point itself moves, from the
+/// outermost pole (which the kernel returns at that one parameter) to the kept end pole;
+/// on a smooth trim these are about the sliver span's length times the trim's speed apart.
+///
 /// # Errors
 ///
 /// `InvalidInput` for a trim that is no 2D B-spline or has no NURB, or an interval of no
@@ -585,14 +592,20 @@ pub fn record_trim(
             })
             .collect()
     };
+    let all = nurb.cpts();
+    let (front, back) = dead_end_poles(&knots, all.len());
+    let kept = knots.len().saturating_sub(front + back);
+    let knots: Vec<f64> = knots.into_iter().skip(front).take(kept).collect();
+    let cpts = all
+        .get(front..all.len().saturating_sub(back))
+        .unwrap_or(all);
     let [su, sv] = scale;
     let same = su == 1.0 && sv == 1.0;
-    let polynomial = nurb.cpts().iter().all(|p| p.w == NOW || p.w == 1.0);
+    let polynomial = cpts.iter().all(|p| p.w == NOW || p.w == 1.0);
     Ok(if polynomial {
         Record2::Spline {
             knots,
-            points: nurb
-                .cpts()
+            points: cpts
                 .iter()
                 .map(|p| {
                     if same {
@@ -606,8 +619,7 @@ pub fn record_trim(
     } else {
         Record2::RationalSpline {
             knots,
-            homogeneous: nurb
-                .cpts()
+            homogeneous: cpts
                 .iter()
                 .map(|p| {
                     let w = if p.w == NOW { 1.0 } else { p.w };
@@ -620,6 +632,30 @@ pub fn record_trim(
                 .collect(),
         }
     })
+}
+
+/// How many poles at the front and at the back of a B-spline with `knots` and `poles`
+/// poles span no parameters: an end run of `r` equal knots longer than degree + 1 leaves
+/// `r - (degree + 1)` poles at that end whose basis functions are zero everywhere. Both are
+/// 0 where the knots do not fit the poles, or where cutting would leave fewer than
+/// degree + 1 poles (the record's checks then judge the trim as it is).
+fn dead_end_poles(knots: &[f64], poles: usize) -> (usize, usize) {
+    let Some(degree) = knots.len().checked_sub(poles + 1).filter(|d| *d >= 1) else {
+        return (0, 0);
+    };
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return (0, 0);
+    };
+    let front = knots.iter().take_while(|&&t| t == first).count();
+    let back = knots.iter().rev().take_while(|&&t| t == last).count();
+    let (front, back) = (
+        front.saturating_sub(degree + 1),
+        back.saturating_sub(degree + 1),
+    );
+    if front + back + degree + 1 > poles {
+        return (0, 0);
+    }
+    (front, back)
 }
 
 fn p3(a: [f64; 3]) -> Point3 {

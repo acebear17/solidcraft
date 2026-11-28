@@ -489,6 +489,121 @@ fn a_trim_goes_back_onto_its_edges_record_interval() {
     );
 }
 
+/// A trim whose last span is a sliver the kernel closes up (its end knots made equal, an
+/// end run of 5 on degree 2) goes back with its end run cut to 3 and the two poles that
+/// span nothing dropped: the record's knots stay within degree + 1 and it runs over the
+/// same points except at the closed-up end itself (solidcore#3387). The dropped poles are
+/// away from the kept end pole, so a record that kept the wrong ones would not match.
+#[test]
+fn a_trim_with_a_closed_up_end_span_goes_back_clamped() {
+    let end = 2.0 + 1.28e-12;
+    let poles = [
+        [0.0, 0.0, 1.0],
+        [0.5, 0.8, 0.9],
+        [1.0, 1.0, 1.0],
+        [1.5, 0.8, 0.8],
+        [2.0, 0.0, 1.0],
+        [2.5, 0.5, 1.0],
+        [3.0, -0.5, 1.0],
+    ];
+    closed_up_trim_goes_back(
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, end, end, end],
+        &poles,
+        [0.0, end],
+        5..7,
+    );
+}
+
+/// The same at the front: a sliver first span closes up into a front run of 5, which goes
+/// back cut to 3 with the first two poles dropped.
+#[test]
+fn a_trim_with_a_closed_up_front_span_goes_back_clamped() {
+    let start = -1.28e-12;
+    let poles = [
+        [-1.0, 0.5, 1.0],
+        [-0.5, -0.5, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.8, 0.9],
+        [1.0, 1.0, 1.0],
+        [1.5, 0.8, 0.8],
+        [2.0, 0.0, 1.0],
+    ];
+    closed_up_trim_goes_back(
+        vec![start, start, start, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        &poles,
+        [start, 2.0],
+        0..2,
+    );
+}
+
+/// Builds the degree 2 trim with `knots` and `poles` over `ends`, checks the kernel closed
+/// a sliver end span into a run of 5, and that the record of it has a run of 3 there,
+/// `poles` without the two at `dead`, and the same points as the kernel's trim everywhere
+/// but the closed-up end. There the kernel returns its outermost pole, a jump from where its
+/// spans end; the record ends where the spans do, at the kept end pole.
+fn closed_up_trim_goes_back(
+    knots: Vec<f64>,
+    poles: &[[f64; 3]],
+    ends: [f64; 2],
+    dead: core::ops::Range<usize>,
+) {
+    let k = k();
+    let c = Record2::RationalSpline {
+        knots,
+        homogeneous: poles.to_vec(),
+    };
+    let kernel = Extent1d::from_raw(ends[0], ends[1]);
+    let built = uv_trim(&c, &kernel, [1.0, 1.0]).unwrap();
+    let part = b_spline_part(&k, &built).unwrap().unwrap().copy();
+    let nurb = part.gw_nurb().unwrap();
+    let kernel_knots = nurb.knots().to_vec();
+    let runs = |v: &[f64]| {
+        let (f, l) = (v[0], v[v.len() - 1]);
+        (
+            v.iter().take_while(|&&t| t == f).count(),
+            v.iter().rev().take_while(|&&t| t == l).count(),
+        )
+    };
+    let (front, back) = runs(&kernel_knots);
+    assert_eq!(front.max(back), 5, "{kernel_knots:?}");
+    assert_eq!(front.min(back), 3, "{kernel_knots:?}");
+    let closed = Curve::from(part);
+    let back_record = record_trim(&k, &closed, &kernel, ends, [1.0, 1.0]).unwrap();
+    let Record2::RationalSpline { knots, homogeneous } = &back_record else {
+        panic!("{back_record:?}");
+    };
+    assert_eq!(runs(knots), (3, 3), "{knots:?}");
+    assert_eq!(knots.len(), 8);
+    assert_eq!(homogeneous.len(), 5);
+    let at_front = dead.start == 0;
+    let mut kept = poles.to_vec();
+    kept.drain(dead);
+    for (got, want) in homogeneous.iter().zip(&kept) {
+        let off = (0..3).map(|i| (got[i] - want[i]).abs()).fold(0.0, f64::max);
+        assert!(off <= 1e-12, "{homogeneous:?} != {kept:?}");
+    }
+    let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+    let again = uv_trim(&back_record, &Extent1d::from_raw(t0, t1), [1.0, 1.0]).unwrap();
+    for i in 0..=20 {
+        if i == if at_front { 0 } else { 20 } {
+            continue;
+        }
+        let t = t0 + (t1 - t0) * f64::from(i) / 20.0;
+        let (a, b) = (at(&k, &closed, t), at(&k, &again, t));
+        assert!(a.distance(b) <= 1e-12, "t = {t}: {a:?} != {b:?}");
+    }
+    let (t, pole) = if at_front {
+        (t0, kept[0])
+    } else {
+        (t1, kept[kept.len() - 1])
+    };
+    let end = at(&k, &again, t);
+    assert!(
+        end.distance(Vec3::new(pole[0], pole[1], 0.0)) <= 1e-12,
+        "{end:?}"
+    );
+}
+
 /// The unit circle about the origin of `frame([0, 0, 0])`, as the rational form of
 /// `((1 - s²), 2 s, 0) / (1 + s²)` with `s(t) = (t - a)²` over [0, 1]: degree 4 in t, its
 /// Bernstein coefficients from the power ones. `s` runs back from `a²` to 0 on [0, a]
